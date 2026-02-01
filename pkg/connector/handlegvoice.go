@@ -47,6 +47,30 @@ const (
 
 var _ bridgev2.BackfillingNetworkAPI = (*GVClient)(nil)
 
+// shouldBridgeThread determines if a thread should be bridged.
+// It returns true for SMS/text threads and voicemail threads, but false for call threads.
+func shouldBridgeThread(thread *gvproto.Thread) bool {
+	hasCallFolder := false
+	hasVoicemailFolder := false
+
+	for _, folder := range thread.Folders {
+		if folder == gvproto.ThreadFolder_ALL_CALL_THREADS {
+			hasCallFolder = true
+		}
+		if folder == gvproto.ThreadFolder_ALL_VOICEMAIL_THREADS {
+			hasVoicemailFolder = true
+		}
+	}
+
+	// Skip threads that are only calls (not voicemails)
+	// Keep voicemails even if they're also tagged as call-related
+	if hasCallFolder && !hasVoicemailFolder {
+		return false
+	}
+
+	return true
+}
+
 func isNewMessages(evt *libgv.RealtimeEvent) bool {
 	w := evt.GetDataWrapper()
 	if len(w) == 0 || len(w[0].GetData()) == 0 {
@@ -119,6 +143,66 @@ func (gc *GVClient) fetchNewMessages(ctx context.Context) {
 		if len(thread.Messages) == 0 {
 			continue
 		}
+
+		// Log all incoming threads for auditing
+		logCtx := zerolog.Ctx(ctx).With().
+			Str("thread_id", thread.ID).
+			Bool("is_text", thread.IsText).
+			Int("folder_count", len(thread.Folders)).
+			Int("message_count", len(thread.Messages)).
+			Strs("phone_numbers", thread.PhoneNumbers).
+			Logger()
+
+		// Log folder details
+		folderNames := make([]string, len(thread.Folders))
+		for i, folder := range thread.Folders {
+			folderNames[i] = folder.String()
+		}
+		logCtx = logCtx.With().Strs("folders", folderNames).Logger()
+
+		// Log contact information
+		if len(thread.Contacts) > 0 {
+			contactInfo := make([]string, len(thread.Contacts))
+			for i, contact := range thread.Contacts {
+				if contact.Name != "" {
+					contactInfo[i] = fmt.Sprintf("%s (%s)", contact.Name, contact.PhoneNumber)
+				} else {
+					contactInfo[i] = contact.PhoneNumber
+				}
+			}
+			logCtx = logCtx.With().Strs("contacts", contactInfo).Logger()
+		}
+
+		// Log latest message details
+		if len(thread.Messages) > 0 {
+			latestMsg := thread.Messages[0]
+			msgLogCtx := logCtx.With().
+				Str("latest_msg_id", latestMsg.ID).
+				Str("latest_msg_type", latestMsg.Type.String()).
+				Int64("latest_msg_timestamp", latestMsg.Timestamp).
+				Logger()
+
+			// Log sender info from the latest message
+			if latestMsg.GetContact() != nil {
+				contact := latestMsg.GetContact()
+				msgLogCtx = msgLogCtx.With().
+					Str("msg_contact_name", contact.Name).
+					Str("msg_contact_phone", contact.PhoneNumber).
+					Logger()
+			}
+			if mms := latestMsg.GetMMS(); mms != nil && mms.SenderPhoneNumber != "" {
+				msgLogCtx = msgLogCtx.With().Str("msg_mms_sender", mms.SenderPhoneNumber).Logger()
+			}
+			logCtx = msgLogCtx
+		}
+
+		// Skip call threads (but keep voicemails and SMS)
+		if !shouldBridgeThread(thread) {
+			logCtx.Info().Msg("Skipping call thread (not bridging)")
+			continue
+		}
+
+		logCtx.Debug().Msg("Processing thread for bridging")
 		lastMessageTS := time.UnixMilli(thread.Messages[0].Timestamp)
 		portalKey := gc.makePortalKey(thread.ID)
 		prevMsg, ok := gc.lastEvents[thread.ID]
